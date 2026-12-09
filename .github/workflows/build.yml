@@ -1,0 +1,84 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    # Links Apple proprietary macOS frameworks (AppKit, ApplicationServices, CoreGraphics),
+    # which require the macOS SDK and cannot be cross-compiled from Linux.
+    # A single macos-latest runner builds both arm64 and x86_64 plus a universal binary.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tests
+        run: swift test --enable-swift-testing --disable-xctest
+
+      - name: Build release binaries (arm64, x86_64, universal)
+        run: |
+          swift build -c release --arch arm64
+          swift build -c release --arch x86_64
+
+          arm64_bin="$(swift build -c release --arch arm64 --show-bin-path)/toggle-overlay-app"
+          x86_64_bin="$(swift build -c release --arch x86_64 --show-bin-path)/toggle-overlay-app"
+
+          mkdir -p dist/universal
+          lipo -create -output dist/universal/toggle-overlay-app "$arm64_bin" "$x86_64_bin"
+          chmod 755 dist/universal/toggle-overlay-app
+
+          tar -C "$(dirname "$arm64_bin")" -czf dist/toggle-overlay-app-darwin-arm64.tar.gz toggle-overlay-app
+          tar -C "$(dirname "$x86_64_bin")" -czf dist/toggle-overlay-app-darwin-x86_64.tar.gz toggle-overlay-app
+          tar -C dist/universal -czf dist/toggle-overlay-app-darwin-universal.tar.gz toggle-overlay-app
+          rm -rf dist/universal
+
+          (cd dist && shasum -a 256 toggle-overlay-app-*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: toggle-overlay-app-darwin
+          path: dist/*
+
+      - name: Publish rolling release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          short_sha="${GITHUB_SHA::7}"
+          commit_subject="$(git log -1 --pretty=%s)"
+          built_at="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+
+          notes="$(cat <<NOTES
+          Rolling build from \`main\` (no version numbers).
+
+          - **Commit:** \`${short_sha}\` — ${commit_subject}
+          - **Built:** ${built_at}
+
+          ### Checksums
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          NOTES
+          )"
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/* --clobber
+            gh release edit latest --title "Latest build" --notes "$notes" --latest
+          else
+            gh release create latest dist/* --title "Latest build" --notes "$notes" --latest
+          fi

@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+.direnv/
+.DS_Store
+result
+dist/
