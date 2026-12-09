@@ -63,7 +63,7 @@
             meta = {
               description = "macOS CLI and focus watcher for toggling apps as floating overlays";
               homepage = "https://github.com/wra-bradshaw/toggle-overlay-app";
-              license = lib.licenses.mit;
+              license = lib.licenses.mit0;
               mainProgram = "toggle-overlay-app";
               platforms = lib.platforms.darwin;
             };
