@@ -57,11 +57,29 @@ public final class MacOSWindowSystem: WindowSystem, @unchecked Sendable {
 
     public func windows(forPID pid: Int32) -> [WindowSnapshot] {
         let axWindows = AccessibilityAPI.copyWindows(forPID: pid)
-        let onScreenIDs = Set(
-            CGWindowInspector.onScreenWindows()
-                .filter { $0.ownerPID == pid && $0.layer == 0 && $0.alpha > 0.01 }
-                .map(\.windowID)
-        )
+        let onScreenForPID = CGWindowInspector.onScreenWindows()
+            .filter { $0.ownerPID == pid && $0.layer == 0 && $0.alpha > 0.01 }
+
+        // Without Accessibility trust, AX returns no windows; fall back to CoreGraphics
+        // layer-0 on-screen windows so status checks and focus-loss auto-hide still work.
+        if axWindows.isEmpty && !AccessibilityAPI.isTrusted() {
+            return onScreenForPID
+                .filter { $0.bounds.width > 1 && $0.bounds.height > 1 }
+                .enumerated()
+                .map { index, win in
+                    WindowSnapshot(
+                        index: index,
+                        windowID: win.windowID,
+                        title: nil,
+                        frame: win.bounds,
+                        isMinimized: false,
+                        isStandard: true,
+                        isOnScreen: true
+                    )
+                }
+        }
+
+        let onScreenIDs = Set(onScreenForPID.map(\.windowID))
 
         var snapshots: [WindowSnapshot] = []
         snapshots.reserveCapacity(axWindows.count)
@@ -113,15 +131,16 @@ public final class MacOSWindowSystem: WindowSystem, @unchecked Sendable {
         let axApp = AXUIElementCreateApplication(pid)
         let axOK = AccessibilityAPI.setBool(hidden, attribute: kAXHiddenAttribute, on: axApp)
 
+        var appKitOK = false
         if let app = NSRunningApplication(processIdentifier: pid) {
             if hidden {
-                _ = app.hide()
+                appKitOK = app.hide()
             } else {
-                _ = app.unhide()
+                appKitOK = app.unhide()
             }
         }
 
-        return axOK
+        return axOK || appKitOK
     }
 
     @discardableResult
@@ -243,7 +262,7 @@ public final class MacOSWindowSystem: WindowSystem, @unchecked Sendable {
         let axFront = AccessibilityAPI.copyBool(axApp, attribute: kAXFrontmostAttribute)
 
         let isHidden = axHidden ?? app.isHidden
-        let isFrontmost = axFront ?? (frontmostPID == pid) || app.isActive
+        let isFrontmost = axFront ?? ((frontmostPID == pid) || app.isActive)
 
         return RunningAppSnapshot(
             pid: pid,

@@ -77,7 +77,19 @@ public final class OverlayController: Sendable {
 
         let windows = system.windows(forPID: app.pid)
         let manageable = windows.filter(\.isManageable)
-        let visibleCount = manageable.filter { !$0.isMinimized && $0.isOnScreen && Geometry.isSubstantiallyOnScreen($0.frame, in: displays) }.count
+        let visibleCount: Int
+        if windows.isEmpty && !system.isAccessibilityTrusted() {
+            visibleCount = system.onScreenWindows().filter { window in
+                window.ownerPID == app.pid
+                    && window.layer == 0
+                    && window.bounds.width > 1
+                    && window.bounds.height > 1
+                    && window.alpha > 0.01
+                    && Geometry.isSubstantiallyOnScreen(window.bounds, in: displays)
+            }.count
+        } else {
+            visibleCount = manageable.filter { !$0.isMinimized && $0.isOnScreen && Geometry.isSubstantiallyOnScreen($0.frame, in: displays) }.count
+        }
         let isStashed = !app.isHidden && !manageable.isEmpty && visibleCount == 0 && manageable.contains { !$0.isMinimized }
         let isFront = isAppFrontmost(app)
 
@@ -99,7 +111,17 @@ public final class OverlayController: Sendable {
         bundleID: String,
         options: OverlayOptions = OverlayOptions()
     ) throws -> OverlayActionResult {
-        guard system.isAccessibilityTrusted() else {
+        let requiresAccessibility: Bool
+        switch command {
+        case .toggle, .show:
+            requiresAccessibility = true
+        case .hide:
+            requiresAccessibility = (options.strategy == .stash)
+        case .status:
+            requiresAccessibility = false
+        }
+
+        if requiresAccessibility && !system.isAccessibilityTrusted() {
             logger.log(bundleID: bundleID, message: "event=error reason=accessibility-denied")
             throw OverlayError.accessibilityNotTrusted
         }
@@ -431,12 +453,14 @@ public final class OverlayController: Sendable {
 
         // Primary strategy: Native hide (verified via CGWindowList).
         if options.strategy == .auto || options.strategy == .hide {
-            let hideCalled = system.setHidden(true, forPID: app.pid)
+            // NSRunningApplication.hide() can return false for non-active apps even when
+            // it succeeds, so verify actual disappearance via CGWindowList.
+            _ = system.setHidden(true, forPID: app.pid)
             let hidOnScreen = waitUntil(timeoutMs: options.hideVerifyTimeoutMs, stepMs: 15) {
                 !hasVisibleOnScreenWindow(pid: app.pid, displays: displays)
             }
 
-            if hideCalled && hidOnScreen {
+            if hidOnScreen {
                 stateStore.remove(bundleID: bundleID)
 
                 // Only hand focus to `below` if this app was frontmost and somehow remained frontmost.
@@ -504,6 +528,11 @@ public final class OverlayController: Sendable {
         below: RunningAppSnapshot?,
         displays: [DisplayInfo]
     ) throws -> OverlayActionResult {
+        guard system.isAccessibilityTrusted() else {
+            logger.log(bundleID: bundleID, message: "event=error reason=accessibility-denied action=stash")
+            throw OverlayError.accessibilityNotTrusted
+        }
+
         let windows = system.windows(forPID: app.pid)
         let candidates = windows.filter {
             $0.isManageable && !$0.isMinimized && Geometry.isSubstantiallyOnScreen($0.frame, in: displays)

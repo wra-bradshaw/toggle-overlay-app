@@ -43,6 +43,8 @@ private final class MockWindowSystem: WindowSystem, @unchecked Sendable {
 
     var pidsIgnoringNativeHide: Set<Int32> = []
     var launchableBundles: [String: (pid: Int32, frame: Rect)] = [:]
+    var setHiddenReturnValue = true
+    var hideAXWindowsWhenUntrusted = false
 
     var movedCursorTo: [Point] = []
     var openedBundles: [String] = []
@@ -68,7 +70,10 @@ private final class MockWindowSystem: WindowSystem, @unchecked Sendable {
     }
 
     func windows(forPID pid: Int32) -> [WindowSnapshot] {
-        appWindows[pid] ?? []
+        if hideAXWindowsWhenUntrusted && !trusted {
+            return []
+        }
+        return appWindows[pid] ?? []
     }
 
     func onScreenWindows() -> [OnScreenWindowInfo] {
@@ -110,7 +115,7 @@ private final class MockWindowSystem: WindowSystem, @unchecked Sendable {
                 frontPID = zOrderPIDs.first(where: { $0 != pid && !(apps[$0]?.isHidden ?? true) })
             }
         }
-        return true
+        return setHiddenReturnValue
     }
 
     @discardableResult
@@ -490,5 +495,79 @@ struct OverlayControllerTests {
             statusProvider: { controller.status(bundleID: $0) }
         )
         #expect(toHideOnAccessory.isEmpty)
+    }
+
+    @Test("Auto-hide detects and natively hides visible overlay without Accessibility trust")
+    func autoHideWorksWithoutAccessibilityTrust() throws {
+        let sys = MockWindowSystem()
+        sys.trusted = false
+        sys.hideAXWindowsWhenUntrusted = true
+        sys.setHiddenReturnValue = false // Simulates NSRunningApplication.hide() returning false on background apps
+
+        sys.apps[100] = RunningAppSnapshot(pid: 100, bundleID: "com.apple.iCal")
+        sys.appWindows[100] = [
+            WindowSnapshot(index: 0, windowID: 1001, title: "Calendar", frame: Rect(x: 280, y: 115, width: 1120, height: 850)),
+        ]
+        sys.apps[200] = RunningAppSnapshot(pid: 200, bundleID: "com.superlogical.rex")
+        sys.appWindows[200] = [
+            WindowSnapshot(index: 0, windowID: 2001, title: "Rex", frame: Rect(x: 0, y: 30, width: 1109, height: 1020)),
+        ]
+        sys.frontPID = 200
+        sys.zOrderPIDs = [200, 100]
+
+        let (controller, _, _) = makeController(system: sys)
+
+        let calStatus = controller.status(bundleID: "com.apple.iCal")
+        #expect(calStatus.visibleWindowCount == 1)
+
+        let toHide = FocusLossPolicy.bundlesToAutoHide(
+            watchedBundles: ["com.apple.iCal"],
+            activatedApp: sys.frontmostApp(),
+            statusProvider: { controller.status(bundleID: $0) }
+        )
+        #expect(toHide == ["com.apple.iCal"])
+
+        let hideResult = try controller.execute(
+            command: .hide,
+            bundleID: "com.apple.iCal",
+            options: OverlayOptions(strategy: .auto, warpCursor: false)
+        )
+        #expect(hideResult.action == "hide")
+        #expect(hideResult.strategyUsed == "hide")
+        #expect(hideResult.verified)
+        #expect(sys.apps[100]?.isHidden == true)
+        #expect(sys.frontPID == 200)
+        #expect(sys.activatedPIDs.isEmpty)
+    }
+
+    @Test("Hide throws accessibilityNotTrusted when stash is required without Accessibility trust")
+    func hideStashFallbackRequiresAccessibilityTrust() {
+        let sys = MockWindowSystem()
+        sys.trusted = false
+        sys.pidsIgnoringNativeHide.insert(300)
+        sys.apps[300] = RunningAppSnapshot(pid: 300, bundleID: "net.imput.helium.app.gmail")
+        sys.appWindows[300] = [
+            WindowSnapshot(index: 0, windowID: 3001, title: "Gmail", frame: Rect(x: 280, y: 115, width: 1120, height: 850)),
+        ]
+        sys.frontPID = 200
+        sys.zOrderPIDs = [300]
+
+        let (controller, _, _) = makeController(system: sys)
+
+        #expect(throws: OverlayError.accessibilityNotTrusted) {
+            try controller.execute(
+                command: .hide,
+                bundleID: "net.imput.helium.app.gmail",
+                options: OverlayOptions(strategy: .auto, warpCursor: false)
+            )
+        }
+
+        #expect(throws: OverlayError.accessibilityNotTrusted) {
+            try controller.execute(
+                command: .hide,
+                bundleID: "net.imput.helium.app.gmail",
+                options: OverlayOptions(strategy: .stash, warpCursor: false)
+            )
+        }
     }
 }
